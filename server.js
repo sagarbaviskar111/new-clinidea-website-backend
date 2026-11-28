@@ -215,18 +215,9 @@ app.get('/api/eventbanner', async (req, res) => {
   }
 });
 
-app.get('/api/studentsimg', async (req, res) => {
-  try {
-    const students = await db.user.findMany({
-      take: 20,
-      select: { id: true, fullName: true, email: true }
-    }).catch(() => []);
-    res.json(students);
-  } catch (error) {
-    console.error('Students fetch error:', error.message);
-    res.json([]);
-  }
-});
+// The website asks for student photos here. There is no photo collection yet, and user
+// accounts (names, emails) must never be returned from a public route.
+app.get('/api/studentsimg', (req, res) => res.json([]));
 
 // Public Lead submit route
 app.post('/api/leads', async (req, res) => {
@@ -272,234 +263,52 @@ app.post('/api/leads', async (req, res) => {
   }
 });
 
-// Public verify certificate route
-app.get('/api/certificate/verify/:certificate_id', async (req, res) => {
+// Public event registration (webinars, demo sessions). Quiz events use the quiz routes.
+app.post('/api/events/register', async (req, res) => {
   try {
-    const cert = await db.certificate.findUnique({
-      where: { certificateId: req.params.certificate_id },
-      include: { user: true, course: true }
+    const text = (value) => (typeof value === 'string' ? value.trim() : '');
+    const eventId = text(req.body.event_id);
+    const name = text(req.body.name);
+    const phone = text(req.body.phone);
+    const email = text(req.body.email).toLowerCase();
+
+    if (!name) return res.status(400).json({ error: 'Name is required' });
+    if (phone.replace(/\D/g, '').length < 8) return res.status(400).json({ error: 'A valid phone number is required' });
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ error: 'A valid email address is required' });
+
+    const event = require('mongoose').isValidObjectId(eventId)
+      ? await db.event.findUnique({ where: { id: eventId } })
+      : null;
+    if (!event) return res.status(404).json({ error: 'Event not found' });
+    if (event.eventType === 'quiz') return res.status(400).json({ error: 'Please use "Take Quiz" for this event.' });
+
+    const existing = await db.eventRegistration.findFirst({
+      where: { eventId, $or: [{ email }, { phone }] }
     });
-    if (!cert) return res.status(404).json({ error: 'Certificate not found or invalid' });
-    res.json({
-      valid: cert.status !== 'revoked',
-      certificate: {
-        certificateId: cert.certificateId,
-        studentName: cert.user?.fullName,
-        courseName: cert.course?.name || cert.courseName,
-        issueDate: cert.issueDate,
-        status: cert.status
-      }
-    });
-  } catch (error) {
-    res.status(500).json({ error: 'Failed to verify certificate' });
-  }
-});
+    if (existing) return res.status(409).json({ error: 'You are already registered for this event.' });
 
-// Public student portfolio (resume-style page) — looked up by the human-readable
-// Student ID, not the Mongo _id. Only exposes public-appropriate fields.
-app.get('/api/public/student-portfolio/:studentId', async (req, res) => {
-  try {
-    const user = await db.user.findFirst({ where: { studentId: req.params.studentId } });
-    if (!user) return res.status(404).json({ error: 'Portfolio not found' });
-    const profile = await db.studentProfile.findFirst({ where: { userId: user.id } });
-    res.json({
-      studentId: user.studentId,
-      fullName: user.fullName,
-      course: user.registeredCourse,
-      portfolio: profile?.portfolio || {}
-    });
-  } catch (error) {
-    console.error('Public portfolio fetch error:', error.message);
-    res.status(500).json({ error: 'Failed to load portfolio' });
-  }
-});
+    const registration = await db.eventRegistration.create({ data: { eventId, name, phone, email } });
 
-// Student Admission Form (multi-step, saved progressively per step)
-app.post('/api/admission', async (req, res) => {
-  try {
-    const {
-      fullName, dateOfBirth, mobileNumber, email, gender, alternateNumber,
-      address, city, state, country, pincode, qualification, institution,
-      yearOfPassing, govtIdNumber, panNumber, course
-    } = req.body;
-
-    if (!fullName || !dateOfBirth || !mobileNumber || !email || !gender) {
-      return res.status(400).json({ error: 'Please fill all required applicant details.' });
-    }
-
-    // Email must be unique across registered (paid) students — but an admin-created
-    // placeholder login (no real payment yet) shouldn't block the same person from
-    // actually registering for real under that email. registrationFeePaid/createdByAdmin
-    // alone aren't a reliable enough signal (older admin-created accounts predate the
-    // createdByAdmin flag), so the real test is whether a genuine enrollment exists —
-    // that's only ever created after an actual completed payment.
-    const existingUser = await db.user.findFirst({ where: { email } });
-    if (existingUser && existingUser.registrationFeePaid) {
-      const hasRealEnrollment = await db.enrollment.findFirst({ where: { userId: existingUser.id } });
-      if (hasRealEnrollment) {
-        return res.status(409).json({ error: 'This email is already registered. Please log in instead of registering again.' });
-      }
-    }
-
-    const admission = await db.admission.create({
+    // Also show the person in admin Leads. A failure here must not undo the registration.
+    await db.lead.create({
       data: {
-        fullName, dateOfBirth, mobileNumber, email, gender, alternateNumber,
-        address, city, state, country, pincode, qualification, institution,
-        yearOfPassing, govtIdNumber, panNumber, course,
-        currentStep: 1,
-        status: 'in_progress'
+        name, phone, email,
+        courseInterest: event.title,
+        source: 'event',
+        status: 'New',
+        message: `Registered for event: ${event.title}`
       }
-    });
+    }).catch((error) => console.error('Event lead creation failed:', error.message));
 
-    res.status(201).json({ success: true, admission });
-  } catch (error) {
-    console.error('Admission create error:', error.message);
-    res.status(500).json({ error: 'Failed to save applicant details.' });
-  }
-});
-
-app.put('/api/admission/:id', async (req, res) => {
-  try {
-    const data = { ...req.body };
-    // Never persist the plaintext password — only a hash, used later so a student can
-    // resume straight to Payment if they abandon the flow after submitting the form.
-    if (data.password) {
-      const bcrypt = require('bcryptjs');
-      data.passwordHash = await bcrypt.hash(data.password, 10);
-      delete data.password;
-    }
-    const updated = await db.admission.update({
-      where: { id: req.params.id },
-      data
-    });
-    const { passwordHash, ...admission } = updated;
-    res.json({ success: true, admission });
-  } catch (error) {
-    console.error('Admission update error:', error.message);
-    res.status(500).json({ error: 'Failed to update admission application.' });
-  }
-});
-
-// Resume an abandoned admission straight to the Payment step. Only allowed once the
-// applicant has completed the Application Form step (Section E + terms + facial +
-// signature), matching the email/password they set on Steps 1 & 2.
-// If this applicant already completed registration and paid (a student account with a
-// studentId already exists for their email), log them straight into their student
-// portfolio instead of walking them into the Payment step again.
-app.post('/api/admission/resume', async (req, res) => {
-  try {
-    const bcrypt = require('bcryptjs');
-    const { email, password } = req.body;
-    if (!email || !password) {
-      return res.status(400).json({ error: 'Email and password are required.' });
-    }
-    const normalizedEmail = String(email).trim();
-
-    const candidates = await db.admission.findMany({
-      where: { email: normalizedEmail },
-      orderBy: { createdAt: 'desc' }
-    });
-
-    for (const candidate of candidates) {
-      if (!candidate.passwordHash || !candidate.applicationFormPdfUrl) continue;
-      const matches = await bcrypt.compare(password, candidate.passwordHash);
-      if (matches) {
-        // Only treat them as "already registered" if a real enrollment (from an actual
-        // completed payment) exists — an admin-created placeholder account with the same
-        // email shouldn't short-circuit them away from finishing this real payment.
-        const existingUser = await db.user.findFirst({ where: { email: normalizedEmail } });
-        const hasRealEnrollment = existingUser && await db.enrollment.findFirst({ where: { userId: existingUser.id } });
-        if (existingUser && existingUser.registrationFeePaid && existingUser.studentId && hasRealEnrollment) {
-          const jwt = require('jsonwebtoken');
-          const JWT_SECRET = process.env.JWT_SECRET || 'super-secret-clinidea-key';
-          const token = jwt.sign({ id: existingUser.id, email: existingUser.email, role: 'student' }, JWT_SECRET, { expiresIn: '24h' });
-          return res.json({ success: true, alreadyRegistered: true, token, studentId: existingUser.studentId });
-        }
-
-        const { passwordHash, ...safeAdmission } = candidate;
-        return res.json({ success: true, admission: safeAdmission });
-      }
+    if (process.env.EMAIL_USER && process.env.EMAIL_PASS) {
+      require('./utils/emailService').sendEventConfirmation(registration, event)
+        .catch((error) => console.error('Event confirmation email failed:', error.message));
     }
 
-    res.status(404).json({ error: 'No submitted application found for this email and password. Make sure you completed the Application Form step before trying to resume.' });
+    res.status(201).json({ success: true, registration });
   } catch (error) {
-    console.error('Admission resume error:', error.message);
-    res.status(500).json({ error: 'Failed to resume application.' });
-  }
-});
-
-app.get('/api/admission/:id', async (req, res) => {
-  try {
-    const found = await db.admission.findUnique({ where: { id: req.params.id } });
-    if (!found) return res.status(404).json({ error: 'Admission application not found' });
-    const { passwordHash, ...admission } = found;
-    res.json(admission);
-  } catch (error) {
-    res.status(500).json({ error: 'Failed to fetch admission application.' });
-  }
-});
-
-// Save terms agreement + facial/signature verification, generate the signed Application
-// Form PDF from the applicant's own saved data, and return it for download.
-app.post('/api/admission/:id/generate-form', async (req, res) => {
-  try {
-    const { termsReadConfirmed, termsAgreed, facialPhotoUrl, signatureUrl } = req.body;
-    if (!termsReadConfirmed || !termsAgreed) {
-      return res.status(400).json({ error: 'Please confirm you have read and agree to the terms and conditions.' });
-    }
-    if (!facialPhotoUrl || !signatureUrl) {
-      return res.status(400).json({ error: 'Live facial verification and digital signature are both required.' });
-    }
-
-    const admission = await db.admission.update({
-      where: { id: req.params.id },
-      data: { termsReadConfirmed, termsAgreed, facialPhotoUrl, signatureUrl, applicationSubmittedAt: new Date() }
-    });
-
-    const { generateApplicationFormPDF } = require('./utils/pdf_generator');
-    const pdfUrl = await generateApplicationFormPDF(admission);
-
-    await db.admission.update({ where: { id: req.params.id }, data: { applicationFormPdfUrl: pdfUrl } });
-
-    res.json({ success: true, pdfUrl });
-  } catch (error) {
-    console.error('Application form generation error:', error.message);
-    res.status(500).json({ error: 'Failed to generate the application form.' });
-  }
-});
-
-// Admission document upload (photo / ID proof / PAN / certificates) -> Cloudinary
-const multer = require('multer');
-const docUpload = multer({ dest: path.join(uploadDir, 'tmp'), limits: { fileSize: 15 * 1024 * 1024 } });
-app.post('/api/admission/upload-document', docUpload.single('file'), async (req, res) => {
-  if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
-  try {
-    const { uploadToCloudinary } = require('./utils/cloudinary');
-    const result = await uploadToCloudinary(req.file.path, 'admission_documents', req.file.originalname);
-    fs.unlink(req.file.path, () => {});
-    res.json({ success: true, url: result.url });
-  } catch (error) {
-    fs.unlink(req.file.path, () => {});
-    console.error('Document upload error:', error.message);
-    res.status(500).json({ error: 'Failed to upload document' });
-  }
-});
-
-// Public coupon validation (used during registration payment, before login)
-app.post('/api/coupons/validate', async (req, res) => {
-  try {
-    const code = String(req.body.code || '').trim().toUpperCase();
-    if (!code) return res.status(400).json({ error: 'Coupon code is required' });
-
-    const coupon = await db.coupon.findFirst({ where: { code } });
-    if (!coupon || coupon.isActive === false) return res.status(400).json({ error: 'Invalid or inactive coupon' });
-    if (coupon.maxUses && (coupon.usedCount || 0) >= coupon.maxUses) return res.status(400).json({ error: 'Coupon usage limit reached' });
-    if (coupon.expiryDate && new Date(coupon.expiryDate) < new Date()) return res.status(400).json({ error: 'Coupon has expired' });
-
-    res.json({ valid: true, code: coupon.code, discountPercent: coupon.discountPercent });
-  } catch (error) {
-    console.error('Coupon validation error:', error.message);
-    res.status(500).json({ error: 'Failed to validate coupon' });
+    console.error('Event registration error:', error.message);
+    res.status(500).json({ error: 'Failed to register for the event' });
   }
 });
 
@@ -546,22 +355,9 @@ try {
 }
 
 try {
-  app.use('/api/student', require('./routes/studentPayments') || express.Router());
-} catch (e) {
-  console.log('Payment routes not found, skipping');
-}
-
-try {
-  // The mentor router already names its resource paths /mentor/... while its
-  // login path is /login. It is mounted directly at /api; the login alias is
-  // registered below to retain the public /api/mentor/login endpoint.
-  app.use('/api', require('./routes/mentor') || express.Router());
-} catch (e) {
-  console.log('Mentor routes not found, skipping');
-}
-
-try {
-  app.use('/api/quiz', require('./routes/quiz') || express.Router());
+  // The quiz router names its full paths (/public/events/..., /admin/events/...),
+  // which is what the frontend calls, so it is mounted at /api.
+  app.use('/api', require('./routes/quiz') || express.Router());
 } catch (e) {
   console.log('Quiz routes not found, skipping');
 }

@@ -11,7 +11,7 @@ const authenticateAdmin = (req, res, next) => {
   if (!token) return res.status(401).json({ error: "Unauthorized" });
   try {
     const decoded = jwt.verify(token, JWT_SECRET);
-    if (!['superadmin', 'counselor', 'mentor', 'lead_manager'].includes(decoded.role)) throw new Error();
+    if (!['admin', 'superadmin', 'counselor', 'mentor', 'lead_manager'].includes(decoded.role)) throw new Error();
     req.adminId = decoded.id;
     next();
   } catch (err) {
@@ -82,6 +82,9 @@ router.post('/public/events/:eventId/start-quiz', async (req, res) => {
   try {
     const eventId = String(req.params.eventId);
     const { name, email, phone, qualification, location, courseInterest } = req.body;
+    if (![name, email, phone].every((value) => typeof value === 'string' && value.trim())) {
+      return res.status(400).json({ error: 'Name, email and phone are required' });
+    }
 
     const event = await db.event.findUnique({
       where: { id: eventId },
@@ -95,7 +98,7 @@ router.post('/public/events/:eventId/start-quiz', async (req, res) => {
     const existing = await db.quizAttempt.findFirst({
       where: {
         eventId,
-        OR: [{ email }, { phone }]
+        $or: [{ email }, { phone }]
       }
     });
 
@@ -116,6 +119,7 @@ router.post('/public/events/:eventId/start-quiz', async (req, res) => {
         location,
         courseInterest,
         status: 'in_progress',
+        startTime: new Date(),
         lastPausedAt: null
       }
     });
@@ -134,11 +138,16 @@ router.get('/public/events/:eventId/quiz-session/:attemptId', async (req, res) =
 
     const attempt = await db.quizAttempt.findUnique({ where: { id: attemptId } });
     if (!attempt || attempt.eventId !== eventId) return res.status(404).json({ error: 'Attempt not found' });
+    if (attempt.status === 'submitted') {
+      return res.json({ status: 'submitted', error: 'You have already completed this quiz.' });
+    }
 
     const event = await db.event.findUnique({
       where: { id: eventId },
       include: { questions: { select: { id: true, questionText: true, optionsJson: true, marks: true } } } 
     });
+
+    if (!event) return res.status(404).json({ error: 'Quiz not found' });
 
     if (attempt.status === 'in_progress' && attempt.lastPausedAt) {
       const pausedAt = new Date(attempt.lastPausedAt);
@@ -151,11 +160,13 @@ router.get('/public/events/:eventId/quiz-session/:attemptId', async (req, res) =
         });
         return res.json({ status: 'submitted', error: 'Quiz auto-submitted due to inactivity (over 5 mins).' });
       }
+      // Back in time: clear the pause so a later reload is not judged by this old one.
+      await db.quizAttempt.update({ where: { id: attemptId }, data: { lastPausedAt: null } });
     }
 
     res.json({
-      attempt,
-      durationMinutes: event.durationMinutes || 30,
+      attempt: { ...attempt, startTime: attempt.startTime || attempt.createdAt },
+      durationMinutes: Number(event.durationMinutes) || 30,
       questions: event.questions 
     });
 
@@ -167,6 +178,9 @@ router.get('/public/events/:eventId/quiz-session/:attemptId', async (req, res) =
 router.post('/public/events/:eventId/quiz-session/:attemptId/pause', async (req, res) => {
   try {
     const { responsesJson } = req.body;
+    const current = await db.quizAttempt.findUnique({ where: { id: String(req.params.attemptId) } });
+    if (!current || current.eventId !== String(req.params.eventId)) return res.status(404).json({ error: 'Attempt not found' });
+    if (current.status === 'submitted') return res.status(400).json({ error: 'Quiz already submitted' });
     await db.quizAttempt.update({
       where: { id: String(req.params.attemptId) },
       data: {
@@ -184,7 +198,11 @@ router.post('/public/events/:eventId/quiz-session/:attemptId/submit', async (req
   try {
     const eventId = String(req.params.eventId);
     const attemptId = String(req.params.attemptId);
-    const { responses } = req.body; // Object: { questionId: selectedOption }
+    const responses = req.body.responses || {}; // Object: { questionId: selectedOption }
+
+    const current = await db.quizAttempt.findUnique({ where: { id: attemptId } });
+    if (!current || current.eventId !== eventId) return res.status(404).json({ error: 'Attempt not found' });
+    if (current.status === 'submitted') return res.status(400).json({ error: 'You have already submitted this quiz.' });
 
     const event = await db.event.findUnique({
       where: { id: eventId },
@@ -194,6 +212,8 @@ router.post('/public/events/:eventId/quiz-session/:attemptId/submit', async (req
     let score = 0;
     let totalMarks = 0;
     
+    if (!event) return res.status(404).json({ error: 'Quiz not found' });
+
     event.questions.forEach(q => {
       totalMarks += q.marks;
       const selected = responses[q.id];

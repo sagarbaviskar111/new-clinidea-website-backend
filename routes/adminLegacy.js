@@ -40,29 +40,6 @@ router.post('/leads/public-submit', async (req, res) => {
   }
 });
 
-// Public Verify Certificate
-router.get('/certificate/verify/:certificate_id', async (req, res) => {
-  try {
-    const cert = await db.certificate.findUnique({
-      where: { certificateId: req.params.certificate_id },
-      include: { user: true, course: true }
-    });
-    if (!cert) return res.status(404).json({ error: 'Certificate not found' });
-    res.json({
-      valid: cert.status !== 'revoked',
-      certificate: {
-        certificateId: cert.certificateId,
-        studentName: cert.user?.fullName,
-        courseName: cert.course?.name || cert.courseName,
-        issueDate: cert.issueDate,
-        status: cert.status
-      }
-    });
-  } catch (error) {
-    res.status(500).json({ error: 'Failed to verify certificate' });
-  }
-});
-
 // --------------------------------------------------------
 // APPLY AUTHENTICATE ADMIN MIDDLEWARE FOR REST OF ROUTES
 // --------------------------------------------------------
@@ -428,6 +405,10 @@ router.post('/verify-registration/:userId', async (req, res) => {
 // --------------------------------------------------------
 // COURSES
 // --------------------------------------------------------
+// The registration link is opened from the public course page, so only web URLs are accepted.
+const isValidRegistrationLink = (link) => !link || /^https?:\/\/\S+$/i.test(link);
+const registrationLinkError = 'Registration link must start with http:// or https://';
+
 router.get('/courses', async (req, res) => {
   try {
     const catalog = await db.course.findMany({ orderBy: { createdAt: 'desc' } });
@@ -439,7 +420,8 @@ router.get('/courses', async (req, res) => {
 
 router.post('/courses', async (req, res) => {
   try {
-    const { name, description, duration, fees, syllabus, brochureUrl, applicationFormUrl, deliveryMode, batchStartDate, paymentPlan } = req.body;
+    const { name, description, duration, fees, syllabus, brochureUrl, deliveryMode, batchStartDate, registrationLink } = req.body;
+    if (!isValidRegistrationLink(registrationLink)) return res.status(400).json({ error: registrationLinkError });
     const course = await db.course.create({
       data: {
         name,
@@ -448,10 +430,9 @@ router.post('/courses', async (req, res) => {
         fees: fees ? parseFloat(fees) : null,
         syllabus,
         brochureUrl,
-        applicationFormUrl,
         deliveryMode,
         batchStartDate,
-        paymentPlan,
+        registrationLink,
         slug: name.toLowerCase().replace(/[^a-z0-9]+/g, '-')
       }
     });
@@ -466,6 +447,7 @@ router.put('/courses/:id', async (req, res) => {
     const data = { ...req.body };
     if (data.fees) data.fees = parseFloat(data.fees);
     delete data.id;
+    if (!isValidRegistrationLink(data.registrationLink)) return res.status(400).json({ error: registrationLinkError });
     const course = await db.course.update({
       where: { id: req.params.id },
       data
@@ -887,6 +869,28 @@ router.get('/events', async (req, res) => {
     res.json(events);
   } catch (error) {
     res.status(500).json({ error: 'Failed to fetch events' });
+  }
+});
+
+// People who registered for an event, or who attempted it when it is a quiz.
+router.get('/events/:id/participants', async (req, res) => {
+  try {
+    const eventId = String(req.params.id);
+    const event = await db.event.findUnique({ where: { id: eventId } });
+    if (!event) return res.status(404).json({ error: 'Event not found' });
+
+    if (event.eventType !== 'quiz') {
+      return res.json(await db.eventRegistration.findMany({ where: { eventId }, orderBy: { createdAt: 'desc' } }));
+    }
+    const attempts = await db.quizAttempt.findMany({ where: { eventId }, orderBy: { createdAt: 'desc' } });
+    res.json(attempts.map(({ responsesJson, ...attempt }) => ({
+      ...attempt,
+      createdAt: attempt.startTime || attempt.createdAt,
+      score: attempt.score ?? null
+    })));
+  } catch (error) {
+    console.error('Fetch participants error:', error.message);
+    res.status(500).json({ error: 'Failed to fetch participants' });
   }
 });
 

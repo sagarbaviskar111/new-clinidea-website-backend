@@ -68,60 +68,6 @@ const sendEmail = async (to, subject, htmlContent, attachmentPath = null) => {
   }
 };
 
-const sendRegistrationReceipt = async (user, amount, transactionId, pdfPath = null) => {
-  const content = `
-    <h3>Hello ${user.fullName},</h3>
-    <p>Welcome to Clinidea Education! Your registration fee has been successfully processed.</p>
-    <div class="receipt-box">
-      <div class="receipt-row"><span>Student Name</span><span>${user.fullName}</span></div>
-      <div class="receipt-row"><span>Course</span><span>${user.registeredCourse || 'Not Selected'}</span></div>
-      <div class="receipt-row"><span>Transaction ID</span><span>${transactionId || 'N/A'}</span></div>
-      <div class="receipt-row"><span>Date</span><span>${new Date().toLocaleDateString()}</span></div>
-      <div class="receipt-row"><span>Amount Paid</span><span>₹${amount}</span></div>
-    </div>
-    <p>We are excited to have you on board. You can now log into your student dashboard using your credentials.</p>
-    <a href="https://clinidea.in/login" class="btn">Login to Dashboard</a>
-  `;
-  await sendEmail(user.email, "Registration Successful & Fee Receipt - Clinidea Education", wrapHtml("Registration Confirmation", content), pdfPath);
-  await sendEmail(adminEmail, "New Registration Alert", wrapHtml("New Registration", `<p>Student <b>${user.fullName}</b> (${user.phone}) has just paid the registration fee.</p>`));
-};
-
-const sendCourseFeeConfirmation = async (user, summary) => {
-  const content = `
-    <h3>Hello ${user.fullName},</h3>
-    <p>Welcome to Clinidea Education! Your registration for <strong>${summary.courseName}</strong> is confirmed.</p>
-    <div class="receipt-box">
-      <div class="receipt-row"><span>Student ID</span><span>${summary.studentId}</span></div>
-      <div class="receipt-row"><span>Course</span><span>${summary.courseName}</span></div>
-      <div class="receipt-row"><span>Total Fees</span><span>₹${summary.totalFees}</span></div>
-      <div class="receipt-row"><span>Amount Paid</span><span>₹${summary.amountPaid}</span></div>
-      ${summary.remainingFees > 0 ? `<div class="receipt-row"><span>Remaining Balance</span><span>₹${summary.remainingFees}</span></div>` : ''}
-      <div class="receipt-row"><span>Transaction ID</span><span>${summary.transactionId || 'N/A'}</span></div>
-    </div>
-    <p>Please keep your Student ID handy — you'll need it to log in and to share your public student portfolio link.</p>
-    <a href="https://clinidea.in/login" class="btn">Login to Your Account</a>
-  `;
-  await sendEmail(user.email, `Registration Confirmed - Student ID ${summary.studentId} - Clinidea Education`, wrapHtml("Registration Confirmed", content));
-  await sendEmail(adminEmail, "New Student Registration", wrapHtml("New Registration", `<p>Student <b>${user.fullName}</b> (${summary.studentId}) registered for <b>${summary.courseName}</b> — paid ₹${summary.amountPaid}.</p>`));
-};
-
-const sendEnrollmentReceipt = async (user, enrollment, transactionId, pdfPath = null) => {
-  const content = `
-    <h3>Hello ${user.fullName},</h3>
-    <p>Your enrollment payment for <strong>${enrollment.courseName}</strong> has been successfully verified.</p>
-    <div class="receipt-box">
-      <div class="receipt-row"><span>Course</span><span>${enrollment.courseName}</span></div>
-      <div class="receipt-row"><span>Transaction ID</span><span>${transactionId || 'N/A'}</span></div>
-      <div class="receipt-row"><span>Payment Type</span><span>${enrollment.paymentType}</span></div>
-      <div class="receipt-row"><span>Date</span><span>${new Date().toLocaleDateString()}</span></div>
-      <div class="receipt-row"><span>Amount Paid</span><span>₹${enrollment.amount}</span></div>
-    </div>
-    <p>Your seat in the upcoming batch is secured. You will receive further instructions shortly.</p>
-  `;
-  await sendEmail(user.email, "Enrollment Confirmation & Fee Receipt", wrapHtml("Enrollment Confirmed", content), pdfPath);
-  await sendEmail(adminEmail, "New Enrollment Alert", wrapHtml("New Enrollment", `<p>Student <b>${user.fullName}</b> has just completed an enrollment payment of ₹${enrollment.amount} for ${enrollment.courseName}.</p>`));
-};
-
 const sendEnquiryThankYou = async (lead) => {
   const content = `
     <h3>Hello ${lead.name},</h3>
@@ -138,6 +84,26 @@ const sendEnquiryThankYou = async (lead) => {
     <p><strong>Course:</strong> ${lead.courseInterest}</p>
     <p><strong>Message:</strong> ${lead.message || 'N/A'}</p>
   `));
+};
+
+// Visitor-typed and admin-typed text is escaped before it goes into an email.
+const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => (
+  { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
+));
+
+const sendEventConfirmation = async (registration, event) => {
+  const date = event.eventDate ? new Date(event.eventDate).toLocaleDateString('en-IN') : 'To be announced';
+  const content = `
+    <h3>Hello ${escapeHtml(registration.name)},</h3>
+    <p>Your registration for <strong>${escapeHtml(event.title)}</strong> is confirmed.</p>
+    <div class="receipt-box">
+      <p><strong>Date:</strong> ${escapeHtml(date)}</p>
+      <p><strong>Time:</strong> ${escapeHtml(event.eventTime || 'To be announced')}</p>
+      ${event.meetingLink ? `<p><strong>Meeting link:</strong> <a href="${escapeHtml(event.meetingLink)}">${escapeHtml(event.meetingLink)}</a></p>` : ''}
+    </div>
+    <p>We look forward to seeing you there!</p>
+  `;
+  await sendEmail(registration.email, `Event Registration Confirmed: ${event.title}`, wrapHtml('Registration Confirmed', content));
 };
 
 const sendQuizResult = async (attempt, score, totalMarks, eventTitle) => {
@@ -181,10 +147,8 @@ const sendEnquiryReminder = async (lead, reminderNumber) => {
 };
 
 module.exports = {
-  sendRegistrationReceipt,
-  sendCourseFeeConfirmation,
-  sendEnrollmentReceipt,
   sendEnquiryThankYou,
+  sendEventConfirmation,
   sendQuizResult,
   sendEnquiryReminder
 };
